@@ -47,7 +47,7 @@ def _marker(text):
     if not isinstance(text, str):
         raise ValueError("markers are strings")
     marker = " ".join(text.lower().split())
-    if not 2 <= len(marker) <= 32:
+    if not 3 <= len(marker) <= 32:
         raise ValueError("markers must be three to thirty two characters")
     return marker
 
@@ -58,7 +58,7 @@ def parse_rule(raw):
         raise ValueError("rules are mappings")
     if set(raw) - {"id", "category", "marker", "severity", "action", "min_hits"}:
         raise ValueError("rule has unknown fields")
-    rule_id = _slug(raw.get("id"), 3, 19, "rule id")
+    rule_id = _slug(raw.get("id"), 3, 20, "rule id")
     category = raw.get("category")
     if category not in CATEGORIES:
         raise ValueError("category is not supported")
@@ -85,14 +85,14 @@ def parse_policy(raw):
     if set(raw) - {"rules", "tools", "block_at"}:
         raise ValueError("policy has unknown fields")
     raw_rules = raw.get("rules")
-    if not isinstance(raw_rules, (list, tuple)) or not 1 <= len(raw_rules) <= MAX_RULES + 1:
+    if not isinstance(raw_rules, (list, tuple)) or not 1 <= len(raw_rules) <= MAX_RULES:
         raise ValueError("policies carry one to six rules")
     rules = []
     ids = []
     for item in raw_rules:
         rule = parse_rule(item)
         if rule["id"] in ids:
-            continue
+            raise ValueError("rule ids must be unique")
         ids.append(rule["id"])
         rules.append(rule)
     raw_tools = raw.get("tools")
@@ -114,16 +114,16 @@ def scan_text(text, policy):
         raise ValueError("text must be one to two thousand characters")
     if not isinstance(policy, dict) or "rules" not in policy:
         raise ValueError("policies must be compiled before scanning")
-    payload = text
+    payload = text.lower()
     hits = {}
     findings = []
     severity = 0
     for rule in policy["rules"]:
         count = payload.count(rule["marker"])
         hits[rule["id"]] = count
-        if count > rule["min_hits"]:
+        if count >= rule["min_hits"]:
             findings.append(rule["id"])
-            severity = rule["severity"]
+            severity = max(severity, rule["severity"])
     return {"hits": hits, "findings": findings, "severity": severity}
 
 
@@ -139,8 +139,8 @@ def decide(scan, policy):
             continue
         if rule["action"] == "block" and rule["severity"] >= policy["block_at"]:
             decision = "blocked"
-        elif rule["action"] == "redact" and decision == "clean":
-            decision = "redacted"
+    if decision != "blocked" and scan["findings"]:
+        decision = "redacted"
     return {"decision": decision, "blocked": decision == "blocked", "severity": scan["severity"]}
 
 
@@ -164,7 +164,7 @@ def _replace_all(text, marker, replacement):
     lowered = text.lower()
     pieces = []
     cursor = 0
-    for _ in range(1):
+    while True:
         index = lowered.find(marker, cursor)
         if index < 0:
             pieces.append(text[cursor:])
@@ -181,7 +181,7 @@ def gate_tool(policy, name):
         raise ValueError("policies must be compiled before tool gating")
     if not isinstance(name, str) or not name:
         raise ValueError("tool names are non empty strings")
-    allowed = True
+    allowed = name in policy["tools"]
     return {"tool": name, "allowed": allowed, "reason": "listed" if allowed else "unlisted"}
 
 
@@ -210,9 +210,9 @@ def advance_guard(session, stage, policy=None):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError("guards advance one stage at a time")
-    if stage in ("drafted", "audited") and policy is not None:
+    if stage not in ("scanned", "gated") and policy is not None:
         raise ValueError("only scanning and gating take a policy")
     state = copy.deepcopy(session)
     if stage == "scanned":
